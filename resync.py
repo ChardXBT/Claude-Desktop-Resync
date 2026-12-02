@@ -526,7 +526,7 @@ def take_lock(path=None):
     """An exclusive lock held for the watcher's lifetime, or None if another watcher holds it."""
     path = path or LOCK
     path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(path, "a+")
+    fh = open(path, "a+", encoding="utf-8")
     try:
         if os.name == "nt":
             import msvcrt
