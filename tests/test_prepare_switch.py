@@ -53,10 +53,10 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(result["protocol"], 1)
         self.assertEqual((result["code"], result["cowork"], result["projects"]), (1, 1, 1))
         target_cow = self.root / resync.COWORK / B / ORG
-        self.assertEqual(json.loads((self.target / "local_one.json").read_text()),
+        self.assertEqual(json.loads((self.target / "local_one.json").read_text(encoding="utf-8")),
                          {"sessionId": "local_one", "title": "source"})
-        self.assertEqual(json.loads((target_cow / "local_two" / "output.json").read_text()), {"result": "kept"})
-        self.assertEqual(json.loads((target_cow / resync.SPACES).read_text())["spaces"], [self.space])
+        self.assertEqual(json.loads((target_cow / "local_two" / "output.json").read_text(encoding="utf-8")), {"result": "kept"})
+        self.assertEqual(json.loads((target_cow / resync.SPACES).read_text(encoding="utf-8"))["spaces"], [self.space])
         for path, content in before.items():
             self.assertEqual((self.root / path).read_bytes(), content)
         for name in ("scheduled-tasks.json", "backlog/tasks.json", "bridge-state.json"):
@@ -74,10 +74,10 @@ class PrepareTests(unittest.TestCase):
     def test_preexisting_temporary_hardlink_cannot_overwrite_outside_file(self):
         self.target.mkdir(parents=True)
         outside = self.base / "outside.txt"
-        outside.write_text("kept")
+        outside.write_text("kept", encoding="utf-8")
         os.link(outside, self.target / ".resync-local_one.json.tmp")
         resync.prepare_switch(self.root, B, ORG)
-        self.assertEqual(outside.read_text(), "kept")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "kept")
 
     def test_explicit_old_root_is_read_only_source_for_gateway_history(self):
         target_root = self.base / "Claude-3p"
@@ -97,12 +97,12 @@ class PrepareTests(unittest.TestCase):
         resync.prepare_switch(self.root, B, ORG)
         backups = list((self.root / "session-switch-backups").rglob("local_one.json"))
         self.assertEqual(len(backups), 1)
-        self.assertEqual(json.loads(backups[0].read_text()), {"title": "old-target"})
+        self.assertEqual(json.loads(backups[0].read_text(encoding="utf-8")), {"title": "old-target"})
         self.assertEqual(self.snapshot(self.code), source)
 
     def test_automatic_prepare_never_propagates_deletions(self):
         self.write(self.target / "local_one.json", {"title": "target-history"})
-        (self.code / "deleted_one").write_text("1")
+        (self.code / "deleted_one").write_text("1", encoding="utf-8")
         before = (self.target / "local_one.json").read_bytes()
         resync.prepare_switch(self.root, B, ORG)
         self.assertEqual((self.target / "local_one.json").read_bytes(), before)
@@ -121,7 +121,7 @@ class PrepareTests(unittest.TestCase):
         other = dict(self.space, id="cccccccc-cccc-cccc-cccc-cccccccccccc", name="Target")
         self.write(target_cow / resync.SPACES, {"spaces": [other], "keep": "yes"})
         resync.prepare_switch(self.root, B, ORG)
-        result = json.loads((target_cow / resync.SPACES).read_text())
+        result = json.loads((target_cow / resync.SPACES).read_text(encoding="utf-8"))
         self.assertEqual(result["keep"], "yes")
         self.assertEqual([x["id"] for x in result["spaces"]], [other["id"], SPACE])
 
@@ -142,7 +142,7 @@ class PrepareTests(unittest.TestCase):
 
     def test_a_chat_deleted_in_the_target_is_never_brought_back(self):
         self.target.mkdir(parents=True)
-        (self.target / "deleted_one").write_text("1")  # Desktop's own tombstone in the target
+        (self.target / "deleted_one").write_text("1", encoding="utf-8")  # Desktop's own tombstone in the target
         resync.prepare_switch(self.root, B, ORG)
         self.assertFalse((self.target / "local_one.json").exists())
         self.assertEqual(resync.prepare_switch(self.root, B, ORG, dry=True)["changes"], {})
