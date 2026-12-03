@@ -170,7 +170,6 @@ class ErrorReportingTests(unittest.TestCase):
         self.assertIn(".resync-", text)
         self.assertIn("PermissionError", text)
 
-
     def test_cleanup_warning_is_retried_until_it_reaches_the_mirror_log(self):
         src = self.base / "source.json"
         dst = self.base / "destination.json"

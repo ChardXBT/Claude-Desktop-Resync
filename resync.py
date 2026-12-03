@@ -548,7 +548,7 @@ def log(msg):
         detail = f"{type(e).__name__}: {e}"
         key = (msg, detail)
         if key in _LOG_FAILURES:
-            return
+            return False
         _LOG_FAILURES.add(key)
         err = sys.stderr
         if err is not None and callable(getattr(err, "write", None)):
