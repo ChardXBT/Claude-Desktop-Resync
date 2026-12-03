@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -31,6 +32,34 @@ class ErrorReportingTests(unittest.TestCase):
                 resync.scan(target)
         self.assertEqual(self.log_text(), "")
 
+    def test_scan_keeps_remaining_entries_when_one_disappears_mid_scan(self):
+        folder = self.base / "scan-race"
+        folder.mkdir()
+        keep = folder / "keep.txt"
+        keep.write_text("keep", encoding="utf-8")
+
+        class Entry:
+            def __init__(self, name, path=None):
+                self.name = name
+                self.path = path
+
+            def stat(self, follow_symlinks=False):
+                if self.path is None:
+                    raise FileNotFoundError(2, "removed")
+                return os.stat(self.path, follow_symlinks=follow_symlinks)
+
+        class Entries:
+            def __enter__(self):
+                return iter([Entry("gone.txt"), Entry("keep.txt", keep)])
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(resync.os, "scandir", return_value=Entries()):
+            result = resync.scan(folder)
+        self.assertEqual(list(result), ["keep.txt"])
+        self.assertFalse(result["keep.txt"][1])
+
     def test_mtime_propagates_permission_error_instead_of_treating_file_as_missing(self):
         target = self.base / "target.json"
         real_stat = resync.os.stat
@@ -59,6 +88,70 @@ class ErrorReportingTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 resync.same(src, dst)
         self.assertEqual(self.log_text(), "")
+
+    def test_scan_error_reaches_mirror_without_overwriting_existing_pointer(self):
+        source = self.base / "scan-source"
+        dest = self.base / "scan-dest"
+        source.mkdir()
+        dest.mkdir()
+        (source / "local_one.json").write_text("source", encoding="utf-8")
+        (dest / "local_one.json").write_text("dest", encoding="utf-8")
+        real_scandir = resync.os.scandir
+
+        def scandir_or_raise(path):
+            if str(path) in {str(dest), resync.lp(dest)}:
+                raise PermissionError(13, "denied")
+            return real_scandir(path)
+
+        folders = {("source", "org"): source, ("dest", "org"): dest}
+        with mock.patch.object(resync.os, "scandir", side_effect=scandir_or_raise):
+            with self.assertRaises(PermissionError):
+                resync.mirror_sessions(resync.MAIN, folders, set(), resync.Writer(False))
+        self.assertEqual((dest / "local_one.json").read_text(encoding="utf-8"), "dest")
+
+    def test_mtime_error_reaches_mirror_without_overwriting_whole_file(self):
+        source = self.base / "mtime-source"
+        dest = self.base / "mtime-dest"
+        source.mkdir()
+        dest.mkdir()
+        name = "scheduled-tasks.json"
+        (source / name).write_text("source", encoding="utf-8")
+        (dest / name).write_text("dest", encoding="utf-8")
+        os.utime(dest / name, (1, 1))
+        real_stat = resync.os.stat
+
+        def stat_or_raise(path, *args, **kwargs):
+            if str(path) in {str(dest / name), resync.lp(dest / name)}:
+                raise PermissionError(13, "denied")
+            return real_stat(path, *args, **kwargs)
+
+        folders = {("source", "org"): source, ("dest", "org"): dest}
+        with mock.patch.object(resync.os, "stat", side_effect=stat_or_raise):
+            with self.assertRaises(PermissionError):
+                resync.mirror_whole(name, folders, set(), resync.Writer(False))
+        self.assertEqual((dest / name).read_text(encoding="utf-8"), "dest")
+
+    def test_same_error_reaches_mirror_without_overwriting_changed_file(self):
+        source = self.base / "same-source"
+        dest = self.base / "same-dest"
+        source.mkdir()
+        dest.mkdir()
+        name = "scheduled-tasks.json"
+        (source / name).write_text("source", encoding="utf-8")
+        (dest / name).write_text("dest", encoding="utf-8")
+        os.utime(dest / name, (1, 1))
+        real_open = open
+
+        def open_or_raise(file, mode="r", *args, **kwargs):
+            if mode == "rb" and Path(file) == dest / name:
+                raise PermissionError(13, "denied")
+            return real_open(file, mode, *args, **kwargs)
+
+        folders = {("source", "org"): source, ("dest", "org"): dest}
+        with mock.patch("builtins.open", open_or_raise):
+            with self.assertRaises(PermissionError):
+                resync.mirror_whole(name, folders, set(), resync.Writer(False))
+        self.assertEqual((dest / name).read_text(encoding="utf-8"), "dest")
 
     def test_copy_logs_temporary_cleanup_failure_and_reraises_original_error(self):
         src = self.base / "source.json"
@@ -128,6 +221,13 @@ class ErrorReportingTests(unittest.TestCase):
     def test_log_failure_with_no_stderr_is_nonfatal(self):
         self.wlog.mkdir()
         with mock.patch.object(sys, "stderr", None):
+            resync.log("watch test")
+
+    def test_log_failure_with_closed_stderr_is_nonfatal(self):
+        self.wlog.mkdir()
+        closed = io.StringIO()
+        closed.close()
+        with mock.patch.object(sys, "stderr", closed):
             resync.log("watch test")
 
 
