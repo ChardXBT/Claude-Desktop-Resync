@@ -24,17 +24,14 @@ class ErrorReportingTests(unittest.TestCase):
     def log_text(self):
         return self.wlog.read_text(encoding="utf-8") if self.wlog.is_file() else ""
 
-    def test_scan_logs_permission_error_once_and_keeps_empty_fallback(self):
+    def test_scan_propagates_permission_error_instead_of_overwriting_unknown_content(self):
         target = self.base / "denied-★-🤖"
         with mock.patch.object(resync.os, "scandir", side_effect=PermissionError(13, "denied")):
-            self.assertEqual(resync.scan(target), {})
-            self.assertEqual(resync.scan(target), {})
-        text = self.log_text()
-        self.assertEqual(text.count("could not scan"), 1)
-        self.assertIn(str(target), text)
-        self.assertIn("PermissionError", text)
+            with self.assertRaises(PermissionError):
+                resync.scan(target)
+        self.assertEqual(self.log_text(), "")
 
-    def test_mtime_logs_permission_error_once_and_keeps_none_fallback(self):
+    def test_mtime_propagates_permission_error_instead_of_treating_file_as_missing(self):
         target = self.base / "target.json"
         real_stat = resync.os.stat
 
@@ -44,14 +41,11 @@ class ErrorReportingTests(unittest.TestCase):
             return real_stat(path, *args, **kwargs)
 
         with mock.patch.object(resync.os, "stat", side_effect=stat_or_raise):
-            self.assertIsNone(resync.mtime(target))
-            self.assertIsNone(resync.mtime(target))
-        text = self.log_text()
-        self.assertEqual(text.count("could not stat"), 1)
-        self.assertIn(str(target), text)
-        self.assertIn("PermissionError", text)
+            with self.assertRaises(PermissionError):
+                resync.mtime(target)
+        self.assertEqual(self.log_text(), "")
 
-    def test_same_logs_permission_error_once_and_keeps_false_fallback(self):
+    def test_same_propagates_permission_error_instead_of_reporting_difference(self):
         src = self.base / "source.json"
         dst = self.base / "destination.json"
         real_open = open
@@ -62,13 +56,9 @@ class ErrorReportingTests(unittest.TestCase):
             return real_open(file, mode, *args, **kwargs)
 
         with mock.patch("builtins.open", open_or_raise):
-            self.assertFalse(resync.same(src, dst))
-            self.assertFalse(resync.same(src, dst))
-        text = self.log_text()
-        self.assertEqual(text.count("could not compare"), 1)
-        self.assertIn(str(src), text)
-        self.assertIn(str(dst), text)
-        self.assertIn("PermissionError", text)
+            with self.assertRaises(PermissionError):
+                resync.same(src, dst)
+        self.assertEqual(self.log_text(), "")
 
     def test_copy_logs_temporary_cleanup_failure_and_reraises_original_error(self):
         src = self.base / "source.json"
