@@ -170,6 +170,26 @@ class ErrorReportingTests(unittest.TestCase):
         self.assertIn(".resync-", text)
         self.assertIn("PermissionError", text)
 
+
+    def test_cleanup_warning_is_retried_until_it_reaches_the_mirror_log(self):
+        src = self.base / "source.json"
+        dst = self.base / "destination.json"
+        src.write_bytes(b"source")
+
+        def failed_copy():
+            with mock.patch.object(resync.shutil, "copy2", side_effect=RuntimeError("copy failed")), \
+                 mock.patch.object(resync.os, "unlink", side_effect=PermissionError(13, "denied")):
+                with self.assertRaisesRegex(RuntimeError, "copy failed"):
+                    resync.Writer(False).copy(src, dst, "test copy")
+
+        self.wlog.mkdir()
+        with contextlib.redirect_stderr(io.StringIO()):
+            failed_copy()
+        self.assertEqual(self.log_text(), "")
+        self.wlog.rmdir()
+        failed_copy()
+        self.assertEqual(self.log_text().count("could not remove temporary file"), 1)
+
     def test_data_logs_temporary_cleanup_failure_and_reraises_original_error(self):
         dst = self.base / "spaces.json"
         with mock.patch.object(resync.os, "replace", side_effect=RuntimeError("replace failed")), \
