@@ -52,8 +52,8 @@ def log_warning_once(msg, key=None):
     key = msg if key is None else key
     if key in _REPORTED:
         return
-    _REPORTED.add(key)
-    log(f"warning: {msg}")
+    if log(f"warning: {msg}"):
+        _REPORTED.add(key)
 
 
 # ---------------------------------------------------------------- filesystem helpers
@@ -551,11 +551,13 @@ def log(msg):
             return
         _LOG_FAILURES.add(key)
         err = sys.stderr
-        if err is not None and hasattr(err, "write"):
+        if err is not None and callable(getattr(err, "write", None)):
             try:
                 print(f"warning: mirror log unavailable while recording {msg!r}: {detail}", file=err)
             except (OSError, ValueError):
                 pass  # stderr is the last fallback; there is no remaining channel for its failure.
+        return False
+    return True
 
 
 def take_lock(path=None):
