@@ -43,6 +43,18 @@ CLI_MARKS = (".local\\bin", "claude-cli-nodejs", "node_modules", "\\npm\\", "pro
 # Never mirrored: bridge-state.json (remote-control bridges are bound to one account),
 # cowork-gb-cache.json (per-account flags), spaces-present/ (the app's own markers and keys).
 
+_REPORTED = set()
+_LOG_FAILURES = set()
+
+
+def log_warning_once(msg, key=None):
+    """Record one copy of a nonfatal filesystem warning in the mirror log."""
+    key = msg if key is None else key
+    if key in _REPORTED:
+        return
+    _REPORTED.add(key)
+    log(f"warning: {msg}")
+
 
 # ---------------------------------------------------------------- filesystem helpers
 def lp(p):
@@ -69,30 +81,36 @@ def scan(d):
     out = {}
     try:
         with os.scandir(lp(d)) as it:
-            for e in it:
-                st = e.stat(follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode):
-                    out[e.name] = (st, False)
-                elif stat.S_ISDIR(st.st_mode) and not getattr(st, "st_reparse_tag", 0):
-                    out[e.name] = (st, True)
-    except OSError:
-        pass
+            entries = list(it)
+    except FileNotFoundError:
+        return out  # Missing folders are normal before creation.
+    for e in entries:
+        try:
+            st = e.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue  # An entry removed mid-scan is absent for this pass.
+        if stat.S_ISREG(st.st_mode):
+            out[e.name] = (st, False)
+        elif stat.S_ISDIR(st.st_mode) and not getattr(st, "st_reparse_tag", 0):
+            out[e.name] = (st, True)
     return out
 
 
 def mtime(p):
     try:
         return os.stat(lp(p), follow_symlinks=False).st_mtime
-    except OSError:
-        return None
+    except FileNotFoundError:
+        pass  # Missing files are normal before creation.
+    return None
 
 
 def same(a, b):
     try:
         with open(lp(a), "rb") as x, open(lp(b), "rb") as y:
             return x.read() == y.read()
-    except OSError:
-        return False
+    except FileNotFoundError:
+        pass  # Concurrent deletion is safe: the following copy observes the final state.
+    return False
 
 
 class Writer:
@@ -117,8 +135,12 @@ class Writer:
         except BaseException:
             try:
                 os.unlink(lp(tmp))
-            except OSError:
-                pass
+            except FileNotFoundError:
+                pass  # The temporary file is already gone, so cleanup is complete.
+            except OSError as e:
+                log_warning_once(f"could not remove temporary file {tmp} after failed copy to {dst}: "
+                                 f"{type(e).__name__}: {e}",
+                                 key=("copy cleanup", str(dst), type(e).__name__, getattr(e, "errno", None)))
             raise
 
     def data(self, dst, data, what):
@@ -135,8 +157,12 @@ class Writer:
         except BaseException:
             try:
                 os.unlink(lp(tmp))
-            except OSError:
-                pass
+            except FileNotFoundError:
+                pass  # The temporary file is already gone, so cleanup is complete.
+            except OSError as e:
+                log_warning_once(f"could not remove temporary file {tmp} after failed write to {dst}: "
+                                 f"{type(e).__name__}: {e}",
+                                 key=("write cleanup", str(dst), type(e).__name__, getattr(e, "errno", None)))
             raise
 
     def remove(self, p, what):
@@ -518,8 +544,18 @@ def log(msg):
             os.replace(WLOG, WLOG.with_suffix(".log.1"))
         with WLOG.open("a", encoding="utf-8") as fh:
             fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
-    except OSError:
-        pass
+    except OSError as e:
+        detail = f"{type(e).__name__}: {e}"
+        key = (msg, detail)
+        if key in _LOG_FAILURES:
+            return
+        _LOG_FAILURES.add(key)
+        err = sys.stderr
+        if err is not None and hasattr(err, "write"):
+            try:
+                print(f"warning: mirror log unavailable while recording {msg!r}: {detail}", file=err)
+            except (OSError, ValueError):
+                pass  # stderr is the last fallback; there is no remaining channel for its failure.
 
 
 def take_lock(path=None):
