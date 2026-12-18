@@ -80,10 +80,12 @@ def scan(d):
     """{name: (DirEntry stat, is_dir)} for regular files and real dirs; never follows links."""
     out = {}
     try:
-        with os.scandir(lp(d)) as it:
-            entries = list(it)
+        directory = os.scandir(lp(d))
     except FileNotFoundError:
         return out  # Missing folders are normal before creation.
+    # An interrupted listing is not evidence that the directory is empty.
+    with directory as it:
+        entries = list(it)
     for e in entries:
         try:
             st = e.stat(follow_symlinks=False)

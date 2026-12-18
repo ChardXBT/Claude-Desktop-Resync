@@ -60,6 +60,47 @@ class ErrorReportingTests(unittest.TestCase):
         self.assertEqual(list(result), ["keep.txt"])
         self.assertFalse(result["keep.txt"][1])
 
+    def test_scan_returns_empty_for_a_missing_directory(self):
+        self.assertEqual(resync.scan(self.base / "not-created"), {})
+
+    def test_partial_directory_iteration_aborts_before_overwriting_existing_file(self):
+        source = self.base / "partial-source"
+        dest = self.base / "partial-destination"
+        source.mkdir()
+        dest.mkdir()
+        name = "local_one.json"
+        (source / name).write_text("source", encoding="utf-8")
+        (dest / name).write_text("destination", encoding="utf-8")
+        real_scandir = resync.os.scandir
+        closed = []
+
+        class InterruptedListing:
+            def __enter__(self):
+                def entries():
+                    yield object()  # An entry was returned before the read failed.
+                    raise FileNotFoundError(2, "interrupted listing")
+                return entries()
+
+            def __exit__(self, *args):
+                closed.append(True)
+
+        def scandir_or_interrupt(path):
+            if str(path) == resync.lp(dest):
+                return InterruptedListing()
+            return real_scandir(path)
+
+        folders = {("source", "org"): source, ("dest", "org"): dest}
+        with mock.patch.object(resync.os, "scandir", side_effect=scandir_or_interrupt):
+            try:
+                resync.mirror_sessions(resync.MAIN, folders, set(), resync.Writer(False))
+            except FileNotFoundError:
+                interrupted = True
+            else:
+                interrupted = False
+        self.assertEqual(closed, [True])
+        self.assertEqual((dest / name).read_text(encoding="utf-8"), "destination")
+        self.assertTrue(interrupted)
+
     def test_mtime_propagates_permission_error_instead_of_treating_file_as_missing(self):
         target = self.base / "target.json"
         real_stat = resync.os.stat
