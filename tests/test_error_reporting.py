@@ -121,7 +121,9 @@ class ErrorReportingTests(unittest.TestCase):
         real_open = open
 
         def open_or_raise(file, mode="r", *args, **kwargs):
-            if mode == "rb" and Path(file) in {src, dst}:
+            if mode == "rb" and str(file) in {
+                str(src), resync.lp(src), str(dst), resync.lp(dst)
+            }:
                 raise PermissionError(13, "denied")
             return real_open(file, mode, *args, **kwargs)
 
@@ -184,7 +186,8 @@ class ErrorReportingTests(unittest.TestCase):
         real_open = open
 
         def open_or_raise(file, mode="r", *args, **kwargs):
-            if mode == "rb" and Path(file) == dest / name:
+            target = dest / name
+            if mode == "rb" and str(file) in {str(target), resync.lp(target)}:
                 raise PermissionError(13, "denied")
             return real_open(file, mode, *args, **kwargs)
 
@@ -254,7 +257,8 @@ class ErrorReportingTests(unittest.TestCase):
         text = err.getvalue()
         self.assertEqual(text.count("mirror log unavailable"), 1)
         self.assertIn("watch test", text)
-        self.assertIn("IsADirectoryError", text)
+        expected_err = "PermissionError" if os.name == "nt" else "IsADirectoryError"
+        self.assertIn(expected_err, text)
 
     def test_expected_missing_files_keep_quiet_fallbacks(self):
         missing = self.base / "missing" / "file.json"
