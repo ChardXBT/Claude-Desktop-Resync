@@ -731,6 +731,9 @@ def pyw():
     return str(cand if cand.exists() else exe)
 
 
+POWERSHELL_TIMEOUT_S = 30  # Matches existing subprocess timeout in this file (line 237).
+
+
 def install(a):
     if os.name != "nt":
         print("--install is for Windows; on other systems run `resync.py --watch` from your login items.")
@@ -741,8 +744,12 @@ def install(a):
           f"$s.TargetPath='{pyw()}';$s.Arguments='\"{script}\" --watch';"
           f"$s.WorkingDirectory='{Path(script).parent}';$s.WindowStyle=7;"
           "$s.Description='Claude Resync: mirror chats and Projects across accounts';$s.Save()")
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           capture_output=True, text=True, timeout=POWERSHELL_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        print(f"Could not create the sign-in shortcut: PowerShell timed out after {POWERSHELL_TIMEOUT_S}s.")
+        return 1
     if r.returncode or not STARTUP.exists():
         print("Could not create the sign-in shortcut:", r.stderr.strip())
         return 1
@@ -766,10 +773,17 @@ def uninstall(a):
         STARTUP.unlink()
     ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(py|pyw|python|pythonw)(\\d.*)?\\.exe$' "
           "-and $_.CommandLine -like '*resync.py*--watch*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
-    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True)
+    timed_out = False
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       capture_output=True, timeout=POWERSHELL_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        print(f"Timed out stopping the background mirror after {POWERSHELL_TIMEOUT_S}s.")
+    running = watch_running()
     print(("Removed from sign-in. " if removed else "It was not set to start at sign-in. ") +
-          "The background mirror is " + ("still running." if watch_running() else "stopped."))
-    return 0
+          "The background mirror is " + ("still running." if running else "stopped."))
+    return 1 if timed_out else 0
 
 
 def main():
