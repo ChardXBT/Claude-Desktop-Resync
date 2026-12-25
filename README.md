@@ -27,7 +27,9 @@ It mirrors every account+org folder to the same content, files included:
 - **Deletions follow you:** deleting a chat (the app leaves a `deleted_<id>` marker), deleting a
   Project, or unarchiving a chat in one account does the same in every account.
 - **Projects** are merged by id; the newer edit wins. Entries that don't match the app's strict
-  Project format are skipped, because one bad entry makes the app reject the whole file.
+  Project format are skipped, because one bad entry makes the app reject the whole file. Each
+  account keeps its own link to the cloud copy the app made of a Project (`migration`); that link
+  is never copied, because another account cannot open it.
 - **Never touched:** your transcripts in `~\.claude\projects`, `bridge-state.json` (remote-control
   bridges belong to one account), `cowork-gb-cache.json`, and the app's `spaces-present` keys.
 - Nothing leaves your machine.
@@ -77,6 +79,45 @@ The full mirror below remains a separate option for explicit first-party account
 
 Optional: right-click `Claude Resync.cmd` > **Send to > Desktop (create shortcut)**.
 
+## claude.ai projects from another account
+
+Projects made on claude.ai live on Anthropic's servers, one set per account, so there is no file to
+mirror. Anthropic does not move data between personal accounts either. These copies can be made
+instead. A free account can export its data; attaching projects needs Cowork in that account.
+
+| Source | Instructions, description | Chats | Knowledge files |
+|---|---|---|---|
+| Claude Desktop's own import (gateway mode only) | yes | yes | no |
+| Data export (`.zip`) given to Resync | yes | no | only if the export has their text |
+| Project attached to a Cowork task in the old account | yes | no | yes, and project memory |
+
+**Gateway mode (Claude Desktop on AI Usage or another gateway)**
+
+1. Quit Claude completely and double-click **Import Claude Projects**. It turns on the app's import page.
+2. Open Claude, go to **Settings > Import & export > Import**, choose **Sign in to claude.ai**, and
+   sign in with the *old* account. Its projects and chats arrive as copies. Importing again does not
+   make duplicates.
+3. Knowledge files: open Claude Desktop signed in to the *old* account, start a Cowork task, attach
+   the projects to it and send a message. The app saves each project's files on this PC. Quit Claude
+   and double-click **Import Claude Projects** again; the files go into the projects from step 2.
+   If the old account has no Cowork, download the files from each project's page on claude.ai and put
+   them in the project's folder.
+
+**Normal mode (signed in to a Claude account)**
+
+1. In the *old* account on claude.ai: **Settings > Privacy > Export data**. Download the `.zip` from
+   the email within 24 hours.
+2. Sign in to the *new* account in Claude Desktop, quit it completely, and drop the `.zip` onto
+   **Import Claude Projects**. For knowledge files, do step 3 above first.
+
+Each project gets a folder in `Claude\Projects\<name>` with its files in `knowledge`. Claude shows the
+imported instructions for you to accept before it uses them. Resync never replaces a file you
+changed: a different version is added as `name (1)`. It backs up the Projects list first, in
+`session-switch-backups`. Running it again only adds what is missing.
+
+This was built against Claude Desktop 19.56994. The folder where the app saves attached projects
+(`.project-cache`) is not documented, so an app update can move it.
+
 ## Commands
 
 ```
@@ -84,6 +125,8 @@ py resync.py --status      accounts, chat/project counts per folder, mirror stat
 py resync.py --dry-run     what a full merge would change; writes nothing
 py resync.py               full merge into every account, including the signed-in one (quit Claude first)
 py resync.py --watch       mirror continuously (what Enable Auto-Sync runs, every 3 s)
+py resync.py --import-projects [EXPORT.zip ...]   add claude.ai projects of another account (quit Claude first)
+py resync.py --enable-import                      turn on Claude Desktop's own import page (gateway mode)
 py resync.py --install     / --uninstall   start or stop the mirror at sign-in
 ```
 
@@ -98,8 +141,8 @@ folder held, which is how deletions are told apart from items a folder never had
 
 ## Limits
 
-- claude.ai **web** chats and web Projects, and remote-control bridges, live on Anthropic's
-  servers per account and do not port.
+- claude.ai chats and projects are copied only when you import them (see above); they are not
+  mirrored. Remote-control bridges live on Anthropic's servers per account and do not port.
 - While Claude is open, the signed-in account only gains things; an edit or deletion made in
   another account reaches it the next time you switch away and back (or after a full merge with
   Claude closed).

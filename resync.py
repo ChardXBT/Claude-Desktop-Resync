@@ -14,14 +14,17 @@ Resync mirrors every account+org folder to the same content, files included:
   py resync.py --watch      keep mirroring in the background, safe while Claude runs
   py resync.py --install    run --watch at every sign-in to Windows, and start it now
   py resync.py --uninstall  stop it and remove it from sign-in
+  py resync.py --import-projects [EXPORT.zip ...]   bring claude.ai projects into the account in use
+  py resync.py --enable-import    turn on Claude Desktop's own claude.ai import (gateway mode)
   --status, --dry-run, --force (skip the "Claude is running" check of a one-off merge)
 
 While Claude runs, the signed-in account's folders are add-only: resync never overwrites or
 deletes anything there, because the running app owns them. It only adds what is missing, and it
 reads them to learn about new chats, edits and deletions, which it carries to every other account.
 """
-import argparse, json, os, re, shutil, stat, subprocess, sys, tempfile, time
+import argparse, json, os, re, shutil, stat, subprocess, sys, tempfile, time, zipfile
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 HOME = Path.home()
@@ -31,6 +34,9 @@ SDIR = re.compile(r"^local_([\w-]+)$")
 DELETED = re.compile(r"^deleted_([\w-]+)$")
 MAIN, COWORK = "claude-code-sessions", "local-agent-mode-sessions"
 SPACES, RSS, ARCH = "spaces.json", "remote-session-spaces.json", "archived-sessions.idx"
+CACHE = ".project-cache"  # <acct>/<org>/.project-cache/<uuid>/: claude.ai projects the app downloaded
+GATEWAY_ORG = "00000000-0000-4000-8000-000000000001"  # the app's org when a gateway profile names none
+EXPORT_MAX = 512 * 1024 * 1024  # the app's own limit for one JSON file in an export
 WHOLE = {MAIN: ("scheduled-tasks.json", "backlog/tasks.json"), COWORK: ("scheduled-tasks.json",)}
 STATE = HOME / ".claude" / "session-resync-state.json"  # what each folder held at the last pass
 AUDIT = HOME / ".claude" / "session-resync.jsonl"
@@ -340,6 +346,13 @@ def valid_space(s):
             and num(s.get("createdAt")) and num(s.get("updatedAt")))
 
 
+def for_account(s, own=None):
+    """A Project as one account should hold it. `migration` links it to that account's own cloud
+    copy: another account's link hides the Project there, and losing the link uploads it twice."""
+    s = {k: v for k, v in s.items() if k != "migration"}
+    return {**s, "migration": own["migration"]} if own and "migration" in own else s
+
+
 def stamp(s):
     t = s.get("updatedAt") if isinstance(s, dict) else None
     return t if isinstance(t, (int, float)) and not isinstance(t, bool) else 0
@@ -388,6 +401,8 @@ def mirror_set(kind, folders, prot, state, w, names=None):
             mine = [i for i in base[p].get(lkey, []) if ok(i)]
             want = [union[key(i)] for i in mine if key(i) in union]  # keep the folder's order
             want += [i for k, i in union.items() if k not in {key(x) for x in mine}]
+            if kind == "projects":
+                want = [for_account(i, items.get(key(i))) for i in want]
             if json.dumps(want, sort_keys=True) != json.dumps(mine, sort_keys=True) and (want or mine):
                 bad = [i for i in base[p].get(lkey, []) if not ok(i)]  # never drop the app's data
                 extra = {"v": 1} if kind == "archived" else {}
@@ -465,6 +480,15 @@ def status(roots, who):
             tag = "  <-- signed in" if p[0] == acct else ""
             print(f"  {short(p[0])}/{short(p[1])}  {nc:4d} code chats  {nw:3d} cowork chats  "
                   f"{npj:3d} projects{tag}")
+    gate = gateway_root()
+    if gate:
+        try:
+            on = (gateway_config(gate)[1].get("claudeAiImport") or {}).get("enabled") is True
+            print("gateway mode: yes; Claude's own claude.ai import is", "on" if on else "off (--enable-import)")
+        except RuntimeError as e:
+            print(f"gateway mode: yes; {e}")
+    saved = {web["uuid"] for web, _ in cached_projects(roots + ([gate] if gate else []))}
+    print(f"claude.ai projects saved on this PC: {len(saved)}")
     print("background mirror:", "installed" if STARTUP.exists() else "not installed",
           "/ running" if watch_running() else "/ not running")
     up = claude_running()
@@ -677,7 +701,7 @@ def prepare_switch(root, account, organization, dry=False, source_roots=()):
                 if valid_space(s):
                     key = s["id"].lower()
                     if key not in projects or stamp(s) > stamp(projects[key]):
-                        projects[key] = s
+                        projects[key] = for_account(s, projects.get(key))
         w = SwitchWriter(dry, root)
         cowork_ids = {LOCAL.match(n).group(1).lower() for d in cow.values() for n in scan(d) if LOCAL.match(n)}
         code = mirror_sessions(MAIN, main, set(), w, exclude=cowork_ids, targets={target}, carry_deletions=False)
@@ -687,6 +711,321 @@ def prepare_switch(root, account, organization, dry=False, source_roots=()):
             w.data(projects_path, {**current, "spaces": want}, "projects merged")
         return {"protocol": 1, "ok": True, "code": len(code), "cowork": len(cw),
                 "projects": len(projects), "changes": w.n}
+
+
+# ---------------------------------------------------------------- claude.ai projects
+def gateway_root():
+    """Claude Desktop's separate data folder while it runs on a gateway, or None."""
+    root = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData/Local") / "Claude-3p"
+    return root if is_gateway(root) else None
+
+
+def is_gateway(root):
+    return (jload(root / "claude_desktop_config.json") or {}).get("deploymentMode") == "3p"
+
+
+def gateway_config(root):
+    """(path, settings) of the gateway profile in use."""
+    applied = (jload(root / "configLibrary" / "_meta.json") or {}).get("appliedId")
+    path = root / "configLibrary" / f"{applied}.json"
+    data = jload(path) if isinstance(applied, str) and UUID.match(applied) else None
+    if data is None:
+        raise RuntimeError("The Claude gateway profile in use could not be read.")
+    return path, data
+
+
+def import_targets(roots):
+    """[(root, account, organization)] of the account Claude Desktop is using now."""
+    for r in roots:
+        if is_gateway(r):
+            acct = (jload(r / "config.json") or {}).get("lastKnownAccountUuid")
+            org = gateway_config(r)[1].get("deploymentOrganizationUuid") or GATEWAY_ORG
+            if not all(isinstance(u, str) and UUID.match(u) for u in (acct, org)):
+                raise RuntimeError("The Claude gateway account could not be read.")
+            return [(r, acct.lower(), org.lower())]
+    who = signed_in(roots) if roots else None
+    out = [(who[1], *p) for p in pairs_of(who[1]) if p[0] == who[0]] if who else []
+    if not out:
+        raise RuntimeError("No signed-in Claude Desktop account was found.")
+    return out
+
+
+def files_root(root):
+    p = (jload(root / "claude_desktop_config.json") or {}).get("coworkUserFilesPath")
+    return Path(p) if isinstance(p, str) and os.path.isabs(p) else HOME / "Claude"
+
+
+def safe_name(name, fallback):
+    """A plain file name: no path parts, reserved names or control characters."""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]', "-", name)
+    stem, ext = os.path.splitext(name.strip(". "))
+    stem, ext = stem.strip(". "), ext.rstrip(". ")[:20]
+    while len((stem + ext).encode("utf-8", "replace")) > 120:
+        stem = stem[:-1]
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", stem):
+        stem = "_" + stem
+    return (stem.rstrip(". ") + ext) or fallback
+
+
+def text(v):
+    return v if isinstance(v, str) else ""
+
+
+def web_project(uuid, name, description, instructions, created=None):
+    return {"uuid": uuid.lower(), "name": text(name).strip() or "Imported project", "description": text(description),
+            "instructions": text(instructions).strip(), "created": created,
+            "files": [], "memory": None, "missing": set(), "cached": False}
+
+
+def export_projects(path):
+    """Projects in a claude.ai data export (.zip), and whose it is. Entries are read, never extracted.
+    An export is either one projects.json or a projects/<uuid>.json for each project."""
+    out, owners, known = [], set(), False
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                n = info.filename
+                known |= n == "conversations.json"
+                if not (n in ("projects.json", "users.json") or (n.startswith("projects/") and n.endswith(".json"))):
+                    continue
+                if info.file_size > EXPORT_MAX:
+                    raise RuntimeError(f"{n} in {path} is too large to read.")
+                data = json.loads(z.read(info))
+                if isinstance(data, dict):
+                    data = data["projects"] if isinstance(data.get("projects"), list) else [data]
+                rows = [p for p in data if isinstance(p, dict) and isinstance(p.get("uuid"), str) and UUID.match(p["uuid"])]
+                if n == "users.json":
+                    owners.update(p["uuid"].lower() for p in rows)
+                    continue
+                known = True
+                for p in rows:
+                    if p.get("is_starter_project"):
+                        continue
+                    try:
+                        created = int(datetime.fromisoformat(text(p.get("created_at")).replace("Z", "+00:00")).timestamp() * 1000)
+                    except (ValueError, OverflowError, OSError):
+                        created = None
+                    web = web_project(p["uuid"], p.get("name"), p.get("description"), p.get("prompt_template"), created)
+                    for d in p.get("docs") if isinstance(p.get("docs"), list) else []:
+                        name = safe_name(text(d.get("filename") or d.get("file_name")), "file") if isinstance(d, dict) else None
+                        if name and isinstance(d.get("content"), str) and d["content"]:
+                            web["files"].append((name, d["content"].encode("utf-8", "replace")))
+                        elif name:
+                            web["missing"].add(name)
+                    out.append(web)
+    except (OSError, ValueError, zipfile.BadZipFile, NotImplementedError) as e:
+        raise RuntimeError(f"{path} is not a claude.ai export that can be read ({type(e).__name__}).") from e
+    if not known:
+        raise RuntimeError(f"{path} is not a claude.ai export.")
+    return out, owners
+
+
+def cached_projects(roots):
+    """(project, account folder name) for each claude.ai project Claude Desktop itself saved on this PC.
+    It does that when a project is attached to a Cowork task, with the knowledge files."""
+    for r in roots:
+        for a, (_, isdir) in sorted(scan(r / COWORK).items()):
+            for o in sorted(scan(r / COWORK / a)) if isdir else []:
+                base = r / COWORK / a / o / CACHE
+                for u in uuid_dirs(base):
+                    meta = jload(base / u / "metadata.json")
+                    if meta is None:
+                        continue  # a download that never finished
+                    web = web_project(u, meta.get("name"), meta.get("description"), meta.get("prompt_template"))
+                    web["cached"] = True
+                    for sub in ("docs", "files"):
+                        for n, (_, d) in sorted(scan(base / u / sub).items()):
+                            if d or n.endswith(".download"):
+                                continue
+                            # The app saves uploads as <last 8 of the id>-<name>.
+                            plain = re.sub(r"^[0-9a-f]{8}-(?![0-9a-f]{4}-)", "", n) if sub == "files" else n
+                            web["files"].append((safe_name(plain, "file"), base / u / sub / n))
+                    if mtime(base / u / "memory.md") is not None:
+                        web["memory"] = base / u / "memory.md"
+                    yield web, a.lower()
+
+
+def put_file(w, folder, name, src):
+    """Add a file; never replace one that differs. Returns once any numbered copy matches."""
+    def content(p):
+        with open(lp(p), "rb") as fh:
+            return fh.read()
+    data = src if isinstance(src, bytes) else content(src)
+    stem, ext = os.path.splitext(name)
+    for n in range(1000):
+        dst = folder / (f"{stem} ({n}){ext}" if n else name)
+        if not os.path.lexists(lp(dst)):
+            w.count("project files added")
+            if not w.dry:
+                os.makedirs(lp(folder), exist_ok=True)
+                with open(lp(dst), "xb") as fh:
+                    fh.write(data)
+            return
+        if os.path.isfile(lp(dst)) and content(dst) == data:
+            return
+    raise RuntimeError(f"Too many versions of {name} in {folder}.")
+
+
+def import_projects(zips, roots, dry=False):
+    """Add claude.ai projects to the account Claude Desktop is using: instructions, description,
+    knowledge files and memory. Sources: data exports, and projects the app saved on this PC."""
+    with merge_lock():
+        if not dry and claude_running() is not False:
+            raise RuntimeError("Quit Claude fully (system tray too) and retry.")
+        targets = import_targets(roots)
+        acct = targets[0][1]
+        found, own = {}, set()
+
+        def add(web, mine):
+            if mine:  # already in this account
+                own.add(web["uuid"])
+                return
+            old = found.setdefault(web["uuid"], web)
+            if old is not web:
+                for k in ("name", "description", "instructions", "memory", "created"):
+                    old[k] = web[k] or old[k]
+                old["files"] += web["files"]
+                old["missing"] |= web["missing"]
+                old["cached"] |= web["cached"]
+        for z in zips:
+            webs, owners = export_projects(z)
+            for web in webs:
+                add(web, acct in owners)
+        for web, folder_acct in cached_projects(roots):
+            add(web, acct.startswith(folder_acct))
+
+        # Read every target before changing anything.
+        plans, uploads, taken = [], {}, set()
+        for r in roots:
+            for p in pairs_of(r):
+                for s in (jload(folder(r, COWORK, *p) / SPACES) or {}).get("spaces") or []:
+                    if valid_space(s):
+                        taken.update(os.path.normcase(text(f.get("path"))) for f in s["folders"] if isinstance(f, dict))
+                        link = s.get("migration")
+                        if isinstance(link, dict) and isinstance(link.get("projectUuid"), str):
+                            uploads[link["projectUuid"].lower()] = s["id"].lower()
+        for root, a, o in targets:
+            d = folder(root, COWORK, a, o)
+            safe_destination(root, d)
+            data = jload(d / SPACES) if mtime(d / SPACES) is not None else {"spaces": []}
+            if data is None or not isinstance(data.get("spaces"), list) or not all(map(valid_space, data["spaces"])):
+                raise RuntimeError("The target Projects file needs manual recovery.")
+            wizard = (jload(d / "import-manifest.json") or {}).get("projects")
+            wizard = {k.lower().rsplit(":", 1)[-1]: text(v.get("spaceId")).lower()
+                      for k, v in (wizard if isinstance(wizard, dict) else {}).items() if isinstance(v, dict)}
+            plans.append((root, d, data, wizard))
+
+        parents = {os.path.normcase(files_root(r) / "Projects") for r in roots}
+        base = files_root(targets[0][0]) / "Projects"
+        new_ms, w = int(time.time() * 1000), Writer(dry)
+        added, matched, missing, zip_only, files = [], [], {}, [], []
+
+        def owned(s):
+            """The Project's folder under Claude's own Projects folder. Others belong to the user."""
+            return next((Path(f["path"]) for f in s["folders"] if isinstance(f, dict) and
+                         os.path.normcase(os.path.dirname(text(f.get("path")))) in parents), None)
+
+        def make_folder(name):
+            name = safe_name(name, "Imported project")
+            for n in range(1000):
+                d = base / (f"{name} ({n})" if n else name)
+                if os.path.normcase(d) not in taken and not os.path.lexists(lp(d)):
+                    taken.add(os.path.normcase(d))
+                    w.mkdir(d)
+                    return d
+            raise RuntimeError(f"Too many folders named {name} in {base}.")
+
+        for web in found.values():
+            shared, was_there = None, False
+            for _, _, data, wizard in plans:
+                ids = (web["uuid"], wizard.get(web["uuid"]), uploads.get(web["uuid"]))
+                s = next((s for i in ids if i for s in data["spaces"] if s["id"].lower() == i), None)
+                was_there |= s is not None
+                if s is None:
+                    if shared is None:
+                        shared = {"id": web["uuid"], "name": web["name"], "folders": [{"path": str(make_folder(web["name"]))}],
+                                  "projects": [], "links": [], "origin": "import",
+                                  "createdAt": web["created"] or new_ms, "updatedAt": new_ms}
+                        if web["description"]:
+                            shared["description"] = web["description"]
+                        if web["instructions"]:  # the app shows these for review before they take effect
+                            shared["pendingImportedInstructions"] = web["instructions"]
+                    s = json.loads(json.dumps(for_account(shared)))
+                    data["spaces"].append(s)
+                elif (web["files"] or web["memory"]) and owned(s) is None:
+                    d = owned(shared) if shared else make_folder(s["name"])
+                    s["folders"].append({"path": str(d)})
+                    s["updatedAt"] = new_ms
+                shared = shared or s
+            (matched if was_there else added).append(web["name"])
+            if web["files"] or web["memory"]:
+                files.append((owned(shared), web))
+            lost = web["missing"] - {n for n, _ in web["files"]}
+            if lost:
+                missing[web["name"]] = len(lost)
+            if not web["cached"]:
+                zip_only.append(web["name"])
+
+        # Projects first: if a file fails, the next run finds the same Project and fills it in.
+        for root, d, data, _ in plans:
+            if (jload(d / SPACES) or {"spaces": []}) != data:
+                sw = SwitchWriter(dry, root)
+                sw.data(d / SPACES, data, "projects files updated")
+                w.n.update({k: w.n.get(k, 0) + v for k, v in sw.n.items()})
+        for d, web in files:
+            for name, src in web["files"]:
+                put_file(w, d / "knowledge", name, src)
+            if web["memory"]:
+                put_file(w, d, "project-memory.md", web["memory"])
+        return {"added": added, "matched": matched, "own": len(own), "missing_files": missing,
+                "zip_only": zip_only, "changes": w.n, "folder": str(base)}
+
+
+def enable_import(roots, dry=False):
+    """Turn on the app's own Settings > Import & export page. Returns False if it was on already."""
+    root = next((r for r in roots if is_gateway(r)), None)
+    if root is None:
+        raise RuntimeError("Claude's claude.ai import exists only in gateway mode, and Claude is not in it.")
+    path, data = gateway_config(root)
+    current = data.get("claudeAiImport") if isinstance(data.get("claudeAiImport"), dict) else {}
+    if current.get("enabled") is True:
+        return False
+    if not dry and claude_running() is not False:
+        raise RuntimeError("Quit Claude fully (system tray too) and retry.")
+    SwitchWriter(dry, root).data(path, {**data, "claudeAiImport": {**current, "enabled": True}}, "settings")
+    return True
+
+
+def projects_command(a):
+    gate = gateway_root()
+    roots = app_roots() + ([gate] if gate else [])
+    plan = "would " if a.dry_run else ""
+    if a.enable_import:
+        if enable_import(roots, a.dry_run):
+            print(f"{plan}turn on claude.ai import in Claude Desktop. Open Settings > Import & export > Import.")
+        else:
+            print("claude.ai import is already on in Claude Desktop (Settings > Import & export).")
+    if a.import_projects is None:
+        return 0
+    r = import_projects(a.import_projects, roots, a.dry_run)
+    for verb, names in (("add", r["added"]), ("update", r["matched"])):
+        for n in names:
+            print(f"{plan}{verb}: {n}")
+    if not r["added"] and not r["matched"]:
+        print("No claude.ai projects from another account were found. Give this command that account's data "
+              "export (.zip), or attach the projects to a Cowork task there first. See README.")
+    if r["own"]:
+        print(f"skipped {r['own']} already in this account")
+    for n, count in r["missing_files"].items():
+        print(f"{n}: {count} file{'s' if count > 1 else ''} not in the export")
+    if r["zip_only"]:
+        print("Exports leave out uploaded knowledge files. Check these projects on claude.ai: " + ", ".join(r["zip_only"]))
+    print(", ".join(f"{v} {k}" for k, v in sorted(r["changes"].items())) or "nothing to change")
+    if a.dry_run:
+        print("(dry run: nothing written)")
+    elif r["changes"]:
+        print(f"Files are in {r['folder']}. Open Claude and accept each project's instructions.")
+    return 0
 
 
 def watch(a):
@@ -801,8 +1140,15 @@ def main():
     ap.add_argument("--app-root", type=Path, help="Claude Desktop data folder for --prepare-switch")
     ap.add_argument("--source-root", type=Path, action="append", default=[], help="read-only old data folder for gateway history recovery")
     ap.add_argument("--json", action="store_true", help="machine-readable result for --prepare-switch")
+    ap.add_argument("--import-projects", nargs="*", metavar="EXPORT.zip",
+                    help="bring claude.ai projects of another account into the account in use")
+    ap.add_argument("--enable-import", action="store_true", help="turn on Claude Desktop's claude.ai import (gateway mode)")
     a = ap.parse_args()
     try:
+        if a.import_projects is not None or a.enable_import:
+            if a.prepare_switch or a.watch or a.install or a.uninstall or a.status or a.force:
+                raise RuntimeError("Import commands cannot be combined with other commands.")
+            return projects_command(a)
         if a.prepare_switch:
             if not a.organization or not a.app_root or a.watch or a.install or a.uninstall or a.status or a.force:
                 raise RuntimeError("Prepare-switch needs an organization and app root, without other commands.")
