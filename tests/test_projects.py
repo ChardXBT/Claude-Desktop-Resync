@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -32,22 +33,23 @@ def moved(uuid):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name).resolve()
+        self.base = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, resync.lp(self.base))  # paths here can pass 260 characters
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(resync, "PASS_LOCK", self.base / "pass.lock").start()
         mock.patch.object(resync, "HOME", self.base / "home").start()
         self.running = mock.patch.object(resync, "claude_running", return_value=False).start()
 
     def write(self, path, data):
+        path = Path(resync.lp(path))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
 
     def read(self, path):
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(Path(resync.lp(path)).read_text(encoding="utf-8"))
 
     def snapshot(self, path):
+        path = Path(resync.lp(path))
         return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
 
 
@@ -223,9 +225,9 @@ class ImportTests(Base):
         (s,) = self.spaces()
         folder = Path(s["folders"][0]["path"])
         self.assertEqual(folder.parent, self.files / "Projects")
-        inside = [p for p in self.files.rglob("*") if p.is_file()]
+        inside = [p for p in Path(resync.lp(self.files)).rglob("*") if p.is_file()]
         self.assertEqual(len(inside), len(names))
-        self.assertTrue(all(p.parent == folder / "knowledge" for p in inside))
+        self.assertTrue(all(p.parent == Path(resync.lp(folder / "knowledge")) for p in inside))
         self.assertFalse((self.base / "evil.txt").exists())
 
     def test_two_projects_with_one_name_get_two_folders(self):
